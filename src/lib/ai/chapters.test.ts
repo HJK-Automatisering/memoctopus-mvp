@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const mockComplete = vi.hoisted(() => vi.fn());
 
@@ -267,5 +267,50 @@ describe('groupIntoChapters', () => {
 
     const call = mockComplete.mock.calls[0][0];
     expect(call.max_tokens).toBe(2000);
+  });
+
+  // A 1.5 h meeting on a 16k Gemma overflowed the window (14385 + 2000 tokens) and every
+  // chapter request failed with a 400. Hosted OpenAI here, so tokens are estimated at
+  // 2.5 chars/token; LLM_CONTEXT_TOKENS shrinks the window to make the case small.
+  describe('fitting a long transcript into the context window', () => {
+    const wordy: TranscriptSegment[] = Array.from({ length: 30 }, (_, i) => ({
+      speaker: `Taler ${(i % 2) + 1}`,
+      start: i * 60,
+      end: (i + 1) * 60,
+      text: `Segment ${i} handler om budgettet. ` + 'Der blev talt længe om detaljerne. '.repeat(12),
+    }));
+    const prompt = () => mockComplete.mock.calls[0][0].messages[0].content as string;
+
+    afterEach(() => { delete process.env.LLM_CONTEXT_TOKENS; });
+
+    it('sends the transcript untouched when it fits', async () => {
+      mockComplete.mockResolvedValueOnce(openaiResponse('{"chapters":[{"startIndex":0,"title":"T","summary":"S"}]}'));
+
+      await groupIntoChapters(wordy);
+
+      expect(prompt()).toContain(wordy[0].text);
+      expect(prompt()).not.toContain('afkortet');
+    });
+
+    it('shortens every segment until the prompt fits, keeping every index', async () => {
+      process.env.LLM_CONTEXT_TOKENS = '4000';
+      mockComplete.mockResolvedValueOnce(openaiResponse('{"chapters":[{"startIndex":0,"title":"T","summary":"S"}]}'));
+
+      await groupIntoChapters(wordy);
+
+      const room = 4000 - 2000 - 128;
+      expect(Math.ceil(prompt().length / 2.5)).toBeLessThanOrEqual(room);
+      expect(prompt()).toContain('afkortet');
+      expect(prompt()).toContain('Segment 0 handler om budgettet.');
+      expect(prompt()).not.toContain(wordy[0].text);
+      for (let i = 0; i < wordy.length; i++) expect(prompt()).toContain(`[${i}] `);
+    });
+
+    it('throws instead of sending a request the model would reject', async () => {
+      process.env.LLM_CONTEXT_TOKENS = '2300';
+
+      await expect(groupIntoChapters(wordy)).rejects.toThrow(/\[chapters\] prompt is/);
+      expect(mockComplete).not.toHaveBeenCalled();
+    });
   });
 });

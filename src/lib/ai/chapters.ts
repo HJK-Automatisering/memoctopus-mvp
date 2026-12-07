@@ -1,5 +1,6 @@
 import { TranscriptSegment } from '@/types';
 import { getLlmClient, llmModel } from './llm-client';
+import { countTokens, getLlmLimits, promptRoomTokens } from './llm-limits';
 
 // Output cap for the chapter JSON: at most 14 chapters, each a title plus a
 // one-or-two sentence summary. Without it the model is handed whatever remains
@@ -29,44 +30,12 @@ export async function groupIntoChapters(segments: TranscriptSegment[]): Promise<
     mins < 90 ? '5–9' :
                 '7–14';
 
-  const transcriptText = segments
-    .map((s, i) => `[${i}] ${fmt(s.start)} [${s.speaker}]: ${s.text}`)
-    .join('\n');
+  const prompt = await fitChaptersPrompt(segments, mins, range);
 
   const response = await getLlmClient().chat.completions.create({
     model: llmModel('gpt-4o'),
     max_tokens: CHAPTERS_MAX_OUTPUT_TOKENS,
-    messages: [
-      {
-        role: 'user',
-        content: `Analyser denne mødetransskription og identificer emneskift.
-
-Hvert segment er markeret med sit indeks [0], [1] osv. og tidsstempel.
-Mødelængde: ca. ${Math.round(mins)} minutter → brug ${range} kapitel${range === '1' ? '' : 'er'}.
-
-Transskription:
-${transcriptText}
-
-Returner JSON uden markdown:
-{
-  "chapters": [
-    {
-      "startIndex": 0,
-      "title": "Kapiteloverskrift på dansk (maks 8 ord)",
-      "summary": "Kort resumé af hvad der diskuteres (1-2 sætninger på dansk)"
-    }
-  ]
-}
-
-Regler:
-- Første kapitel starter ALTID ved startIndex 0
-- startIndex skal være stigende for hvert kapitel
-- Det sidste kapitel dækker automatisk resten af transskriptionen til og med segment ${segments.length - 1}
-- Antal kapitler: ${range}
-- Titler og resuméer på dansk
-- Opdel efter emne, ikke kronologi`,
-      },
-    ],
+    messages: [{ role: 'user', content: prompt }],
   });
 
   const raw = response.choices[0]?.message?.content ?? '';
@@ -121,6 +90,112 @@ Regler:
       },
     ];
   }
+}
+
+// ─── Fitting the prompt into the context window ──────────────────────────────
+
+// Shorten segments at most this many times before giving up.
+const MAX_SHRINKS = 6;
+
+// Below this many characters per segment there is too little left to tell topics apart.
+const MIN_SEGMENT_CHARS = 40;
+
+// Margin under the exact ratio when shrinking, so one pass usually lands inside the room.
+const SHRINK_SAFETY = 0.9;
+
+function renderSegments(segments: TranscriptSegment[], maxChars: number): string {
+  return segments
+    .map((s, i) => {
+      const text = s.text.length > maxChars ? `${s.text.slice(0, maxChars).trimEnd()}…` : s.text;
+      return `[${i}] ${fmt(s.start)} [${s.speaker}]: ${text}`;
+    })
+    .join('\n');
+}
+
+function buildChaptersPrompt(
+  transcriptText: string,
+  mins: number,
+  range: string,
+  lastIndex: number,
+  shortened: boolean,
+): string {
+  return `Analyser denne mødetransskription og identificer emneskift.
+
+Hvert segment er markeret med sit indeks [0], [1] osv. og tidsstempel.${
+    shortened ? '\nLange segmenter er afkortet (markeret med …) — brug det, der er med, til at finde emneskiftene.' : ''
+  }
+Mødelængde: ca. ${Math.round(mins)} minutter → brug ${range} kapitel${range === '1' ? '' : 'er'}.
+
+Transskription:
+${transcriptText}
+
+Returner JSON uden markdown:
+{
+  "chapters": [
+    {
+      "startIndex": 0,
+      "title": "Kapiteloverskrift på dansk (maks 8 ord)",
+      "summary": "Kort resumé af hvad der diskuteres (1-2 sætninger på dansk)"
+    }
+  ]
+}
+
+Regler:
+- Første kapitel starter ALTID ved startIndex 0
+- startIndex skal være stigende for hvert kapitel
+- Det sidste kapitel dækker automatisk resten af transskriptionen til og med segment ${lastIndex}
+- Antal kapitler: ${range}
+- Titler og resuméer på dansk
+- Opdel efter emne, ikke kronologi`;
+}
+
+// The whole transcript goes in one call, so a long meeting used to overflow the window
+// (a 1.5 h meeting on a 16k Gemma: 14385 input + 2000 output tokens) and every chapter
+// request failed with a 400. Every segment stays in — the model must see each index to
+// place a boundary — but when the prompt does not fit, each segment's text is cut to a
+// shared maximum length, shrunk until the prompt fits. Topic shifts survive that well;
+// the full text is still what the referat is written from.
+async function fitChaptersPrompt(
+  segments: TranscriptSegment[],
+  mins: number,
+  range: string,
+): Promise<string> {
+  const lastIndex = segments.length - 1;
+  const room = promptRoomTokens(0, {
+    contextTokens: getLlmLimits().contextTokens,
+    maxOutputTokens: CHAPTERS_MAX_OUTPUT_TOKENS,
+  });
+
+  const build = (maxChars: number, shortened: boolean) =>
+    buildChaptersPrompt(renderSegments(segments, maxChars), mins, range, lastIndex, shortened);
+
+  let maxChars = segments.reduce((max, s) => Math.max(max, s.text.length), 0);
+  let prompt = build(maxChars, false);
+  let tokens = await countTokens(prompt);
+  for (let shrinks = 0; tokens > room; shrinks++) {
+    if (shrinks >= MAX_SHRINKS || maxChars <= MIN_SEGMENT_CHARS) {
+      throw new Error(
+        `[chapters] prompt is ${tokens} tokens against room ${room} after ${shrinks} shrinks ` +
+          `(${segments.length} segments, ${maxChars} chars each at most)`,
+      );
+    }
+    // Aim for the character length the room allows at this prompt's chars/token, and
+    // search the largest per-segment cap that renders within it: one cap applies to all
+    // segments, so cutting it by the overflow ratio alone barely moves a transcript whose
+    // long segments are few. The token count below is the real check.
+    const targetChars = Math.floor(prompt.length * (room / tokens) * SHRINK_SAFETY);
+    let lo = MIN_SEGMENT_CHARS;
+    let hi = maxChars - 1;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (build(mid, true).length <= targetChars) lo = mid;
+      else hi = mid - 1;
+    }
+    maxChars = lo;
+    prompt = build(maxChars, true);
+    tokens = await countTokens(prompt);
+  }
+  return prompt;
 }
 
 function fmt(seconds: number): string {
